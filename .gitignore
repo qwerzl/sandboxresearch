@@ -1,0 +1,19 @@
+# Extracted iOS golden rootfs & APFS CoW sandbox instances
+/base/
+/sandboxes/
+
+# Firmware downloads, Rust GPU sources cache & build outputs
+/imac/work/
+/imac/build/
+
+# Python & macOS Finder metadata
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Local test archives & packages
+*.ipa
+*.ipsw
+*.aea
+*.dmg
+*.logarchive

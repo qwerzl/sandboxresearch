@@ -1,0 +1,909 @@
+#!/usr/bin/env python3
+"""
+sandboxctl — APFS Copy-on-Write Native iOS Sandbox Manager for Apple Silicon macOS.
+
+Built around the clean-room native macOS iDroid runtime (`imac/`):
+  - Golden base rootfs (`base/root`) unpacked once from official Apple CDN firmware
+  - Instant (<1s, zero-initial-block) APFS CoW sandbox creation, reset, and snapshots (`cp -cR`)
+  - Per-sandbox isolated `--root`, `--scratch` shared-memory arena, `--serial`, `--panel-port`, and GPU socket
+  - Native Apple Silicon Metal GPU acceleration (`gpu-host` + `reims-graphics.bundle`)
+  - Offline & live unencrypted `.ipa` installation via `iDroidInbox`
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import ipaddress
+import json
+import os
+import plistlib
+import random
+import re
+import shutil
+import signal
+import socket
+import string
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+IMAC_DIR = BASE_DIR / "imac"
+FW_DIR = IMAC_DIR / "work" / "firmware"
+BASE_ROOT = BASE_DIR / "base" / "root"
+SANDBOXES_DIR = BASE_DIR / "sandboxes"
+
+IKERNEL_BIN = IMAC_DIR / "build" / "macos" / "ikernel"
+FWPREP_BIN = IMAC_DIR / "build" / "macos" / "fwprep"
+NETCFG_BIN = IMAC_DIR / "build" / "macos" / "idroid-netcfg"
+GPU_DIR = IMAC_DIR / "build" / "macos" / "gpu"
+GPU_HOST_BIN = GPU_DIR / "bin" / "gpu-host"
+
+GUEST_METAL_BUNDLE = IMAC_DIR / "build" / "gpu" / "bundle" / "reims-graphics.bundle"
+GUEST_AUDIO_DRIVER = IMAC_DIR / "build" / "guest-audio" / "iDroidAudio.driver"
+GUEST_DNS_BIN = IMAC_DIR / "build" / "guest-dns" / "idroid-dns"
+GUEST_INSTALLER_DIR = IMAC_DIR / "build" / "guest-installer"
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def check_name(name: str, kind: str = "sandbox") -> None:
+    if not NAME_RE.match(name):
+        die(f"invalid {kind} name {name!r} (use 1-40 chars of A-Z, a-z, 0-9, '.', '_', '-')")
+
+
+def apfs_clone(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        trash = dst.parent / f".trash-{dst.name}-{os.getpid()}-{int(time.time() * 1000)}"
+        os.rename(dst, trash)
+        subprocess.Popen(
+            ["/bin/rm", "-rf", str(trash)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    try:
+        import ctypes
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        libc.clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        libc.clonefile.restype = ctypes.c_int
+        if libc.clonefile(os.fsencode(str(src)), os.fsencode(str(dst)), 0) == 0:
+            return
+    except Exception:
+        pass
+    r = subprocess.run(["/bin/cp", "-cR", str(src), str(dst)], capture_output=True, text=True)
+    if r.returncode != 0:
+        err = r.stderr.strip() or "cp -cR failed"
+        die(f"APFS CoW clone failed ({src} -> {dst}): {err}")
+
+
+def generate_serial() -> str:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ0123456789"
+    return "SBX" + "".join(random.choice(alphabet) for _ in range(9))
+
+
+def allocate_panel_port() -> int:
+    used = set()
+    if SANDBOXES_DIR.is_dir():
+        for meta_file in SANDBOXES_DIR.glob("*/meta.json"):
+            try:
+                used.add(int(json.loads(meta_file.read_text()).get("panel_port", 0)))
+            except Exception:
+                pass
+    port = 27042
+    while port in used:
+        port += 10
+    return port
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def find_sandbox_pids(root_dir: Path, gpu_socket: str) -> list[int]:
+    r = subprocess.run(["/bin/ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True)
+    pids = []
+    root_token = f"--root {root_dir}"
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        cmd = parts[1]
+        if pid == os.getpid():
+            continue
+        if root_token in cmd or (gpu_socket and gpu_socket in cmd and "gpu-host" in cmd):
+            pids.append(pid)
+    return pids
+
+
+def sandbox_is_running(sbx_dir: Path) -> tuple[bool, dict]:
+    rt_file = sbx_dir / "runtime.json"
+    rt = {}
+    if rt_file.is_file():
+        try:
+            rt = json.loads(rt_file.read_text())
+        except Exception:
+            rt = {}
+    root_dir = sbx_dir / "root"
+    gpu_sock = rt.get("gpu_socket", f"/tmp/idroid-sbx-{sbx_dir.name}.sock")
+    live_pids = find_sandbox_pids(root_dir, gpu_sock)
+    ik_pid = int(rt.get("ikernel_pid", 0) or 0)
+    gh_pid = int(rt.get("gpu_host_pid", 0) or 0)
+    running = bool(live_pids) or pid_alive(ik_pid) or pid_alive(gh_pid)
+    return running, rt
+
+
+def stage_guest_components(root_dir: Path) -> None:
+    if GUEST_METAL_BUNDLE.is_dir():
+        ext_dst = root_dir / "System" / "Library" / "Extensions" / "reims-graphics.bundle"
+        if ext_dst.exists():
+            shutil.rmtree(ext_dst)
+        ext_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(GUEST_METAL_BUNDLE, ext_dst)
+        print("  [+] Staged Metal guest driver (reims-graphics.bundle)")
+
+    if (GUEST_AUDIO_DRIVER / "iDroidAudio").is_file():
+        hal_dst = root_dir / "Library" / "Audio" / "Plug-Ins" / "HAL" / "iDroidAudio.driver"
+        if hal_dst.exists():
+            shutil.rmtree(hal_dst)
+        hal_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(GUEST_AUDIO_DRIVER, hal_dst)
+        os.chmod(hal_dst / "iDroidAudio", 0o755)
+        print("  [+] Staged CoreAudio guest HAL driver (iDroidAudio.driver)")
+
+    libexec = root_dir / "usr" / "libexec"
+    libexec.mkdir(parents=True, exist_ok=True)
+    need_job_refresh = False
+
+    # Note: idroid-dns is Android-only (requires Android dns.sock); macOS uses idroid-netcfg instead.
+    stale_dns = libexec / "idroid-dns"
+    if stale_dns.exists():
+        stale_dns.unlink()
+        need_job_refresh = True
+
+    installd_bin = GUEST_INSTALLER_DIR / "idroid-installd"
+    if installd_bin.is_file():
+        shutil.copy2(installd_bin, libexec / "idroid-installd")
+        os.chmod(libexec / "idroid-installd", 0o755)
+        for dylib_name in [
+            "idroid-map-snapshot.dylib",
+            "idroid-airdrop.dylib",
+            "idroid-sensors.dylib",
+            "idroid-status-bar.dylib",
+        ]:
+            src_d = GUEST_INSTALLER_DIR / dylib_name
+            if src_d.is_file():
+                shutil.copy2(src_d, libexec / dylib_name)
+        need_job_refresh = True
+        print("  [+] Staged IPA installer daemon & guest adapters (idroid-installd)")
+
+    if NETCFG_BIN.is_file():
+        local_bin = root_dir / "usr" / "local" / "bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(NETCFG_BIN, local_bin / "idroid-netcfg")
+        os.chmod(local_bin / "idroid-netcfg", 0o755)
+        print("  [+] Staged macOS network sync daemon (idroid-netcfg)")
+
+    if need_job_refresh and FWPREP_BIN.is_file():
+        subprocess.run([str(FWPREP_BIN), "job", "-root", str(root_dir)], check=True)
+        print("  [+] Updated launchd job cache via fwprep job")
+
+    repair_py = IMAC_DIR / "scripts" / "repair-widgets-macos.py"
+    if repair_py.is_file():
+        env = os.environ.copy()
+        env["IDROID_ROOT"] = str(root_dir)
+        subprocess.run([sys.executable, str(repair_py)], env=env, check=True)
+
+    lp = root_dir / "System" / "Library" / "xpc" / "launchd.plist"
+    if lp.is_file():
+        doc = plistlib.loads(lp.read_bytes())
+        changed = False
+        for job in doc.get("LaunchDaemons", {}).values():
+            jenv = job.get("EnvironmentVariables")
+            if isinstance(jenv, dict) and "MallocStackLoggingDirectory" in jenv:
+                jenv = dict(jenv)
+                jenv.pop("MallocStackLoggingDirectory", None)
+                if jenv:
+                    job["EnvironmentVariables"] = jenv
+                else:
+                    job.pop("EnvironmentVariables", None)
+                changed = True
+        if changed:
+            tmp = lp.with_suffix(".plist.tmp")
+            tmp.write_bytes(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY, sort_keys=False))
+            os.replace(tmp, lp)
+            print("  [+] Stripped MallocStackLoggingDirectory from LaunchDaemons for macOS backend")
+
+
+def sync_host_network(root_dir: Path) -> None:
+    def run_cmd(cmd: list[str], inp: str | None = None) -> str:
+        try:
+            r = subprocess.run(cmd, input=inp, text=True, capture_output=True, timeout=3)
+            return r.stdout if r.returncode == 0 else ""
+        except Exception:
+            return ""
+
+    if NETCFG_BIN.is_file():
+        dst_netcfg = root_dir / "usr" / "local" / "bin" / "idroid-netcfg"
+        dst_netcfg.parent.mkdir(parents=True, exist_ok=True)
+        need_copy = not dst_netcfg.is_file()
+        if not need_copy:
+            try:
+                need_copy = dst_netcfg.read_bytes() != NETCFG_BIN.read_bytes()
+            except OSError:
+                need_copy = True
+        if need_copy:
+            shutil.copy2(NETCFG_BIN, dst_netcfg)
+            os.chmod(dst_netcfg, 0o755)
+
+    svc_id = "11111111-2222-3333-4444-555555555555"
+    g_ipv4 = run_cmd(["scutil"], "show State:/Network/Global/IPv4\n")
+    m_if = re.search(r"PrimaryInterface\s*:\s*(\S+)", g_ipv4)
+    m_rt = re.search(r"Router\s*:\s*(\S+)", g_ipv4)
+    host_iface = m_if.group(1) if m_if else "en0"
+    router = m_rt.group(1) if m_rt else ""
+
+    addr, mask = "", "255.255.255.0"
+    ifc = run_cmd(["ifconfig", host_iface])
+    m_in = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\s+(?:-->\s+\S+\s+)?netmask\s+(0x[0-9a-fA-F]+)", ifc)
+    if m_in:
+        addr = m_in.group(1)
+        mask = socket.inet_ntoa(int(m_in.group(2), 16).to_bytes(4, "big"))
+    elif host_iface != "en0":
+        ifc_en0 = run_cmd(["ifconfig", "en0"])
+        m_en0 = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\s+netmask\s+(0x[0-9a-fA-F]+)", ifc_en0)
+        if m_en0:
+            addr = m_en0.group(1)
+            mask = socket.inet_ntoa(int(m_en0.group(2), 16).to_bytes(4, "big"))
+
+    # On macOS, ikernel forwards NECP (necp_client_action) and NET_RT_IFLIST2 directly to the
+    # host Darwin kernel, so guest SCDynamicStore must publish the exact active host primary
+    # interface name (e.g. en0 or utun*) for Network.framework path satisfaction to match NECP.
+    iface = host_iface
+
+    g_dns = run_cmd(["scutil"], "show State:/Network/Global/DNS\n")
+    dns: list[str] = []
+    for m in re.finditer(r"^\s*\d+\s*:\s*(\S+)\s*$", g_dns, re.M):
+        cand = m.group(1)
+        try:
+            ip = ipaddress.ip_address(cand)
+            if not ip.is_loopback and cand not in dns:
+                dns.append(cand)
+        except ValueError:
+            pass
+    if not dns:
+        sc_dns = run_cmd(["scutil", "--dns"])
+        for m in re.finditer(r"nameserver\[\d+\]\s*:\s*(\S+)", sc_dns):
+            cand = m.group(1)
+            try:
+                ip = ipaddress.ip_address(cand)
+                if not ip.is_loopback and cand not in dns:
+                    dns.append(cand)
+            except ValueError:
+                pass
+    dns = [d for d in dns if ":" not in d] + [d for d in dns if ":" in d]
+    if not dns:
+        dns = ([router] if router else []) + ["223.5.5.5", "1.1.1.1"]
+
+    net_cfg = {
+        "Interface": iface,
+        "HostInterface": host_iface,
+        "ServiceID": svc_id,
+        "Addresses": [addr] if addr else [],
+        "SubnetMasks": [mask] if addr else [],
+        "Router": router,
+        "DNS": dns,
+    }
+    etc_dir = root_dir / "private" / "etc"
+    etc_dir.mkdir(parents=True, exist_ok=True)
+    with open(etc_dir / "idroid-net.plist", "wb") as f:
+        plistlib.dump(net_cfg, f, fmt=plistlib.FMT_XML)
+
+    prefs_dir = root_dir / "private" / "var" / "preferences" / "SystemConfiguration"
+    prefs_dir.mkdir(parents=True, exist_ok=True)
+    set_id = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+    ipv4_pref: dict = {"ConfigMethod": "Manual" if addr else "DHCP"}
+    if addr:
+        ipv4_pref["Addresses"] = [addr]
+        ipv4_pref["SubnetMasks"] = [mask]
+    if router:
+        ipv4_pref["Router"] = router
+
+    prefs = {
+        "CurrentSet": f"/Sets/{set_id}",
+        "NetworkServices": {
+            svc_id: {
+                "DNS": {"ServerAddresses": dns},
+                "IPv4": ipv4_pref,
+                "IPv6": {"ConfigMethod": "Automatic"},
+                "Interface": {
+                    "DeviceName": iface,
+                    "Hardware": "AirPort",
+                    "Type": "Ethernet",
+                    "UserDefinedName": "Wi-Fi",
+                },
+                "Proxies": {"ExceptionsList": ["*.local", "169.254/16"], "FTPPassive": 1},
+                "UserDefinedName": "Wi-Fi",
+            }
+        },
+        "Sets": {
+            set_id: {
+                "Network": {
+                    "Global": {"IPv4": {"ServiceOrder": [svc_id]}},
+                    "Interface": {iface: {}},
+                    "Service": {svc_id: {"__LINK__": f"/NetworkServices/{svc_id}"}},
+                },
+                "UserDefinedName": "Automatic",
+            }
+        },
+        "System": {
+            "Network": {"HostNames": {"LocalHostName": "iPhone"}},
+            "System": {"ComputerName": "iPhone", "HostName": "iPhone"},
+        },
+    }
+    with open(prefs_dir / "preferences.plist", "wb") as f:
+        plistlib.dump(prefs, f, fmt=plistlib.FMT_XML)
+
+    netcfg_guest = root_dir / "usr" / "local" / "bin" / "idroid-netcfg"
+    launchd_plist = root_dir / "System" / "Library" / "xpc" / "launchd.plist"
+    if netcfg_guest.is_file() and launchd_plist.is_file():
+        orig = Path(str(launchd_plist) + ".orig")
+        if not orig.exists():
+            shutil.copy2(launchd_plist, orig)
+        with open(launchd_plist, "rb") as f:
+            ld = plistlib.load(f)
+        daemons = ld.setdefault("LaunchDaemons", {})
+        key = "/System/Library/LaunchDaemons/dev.idroid.netcfg.plist"
+        entry = {
+            "Label": "dev.idroid.netcfg",
+            "ProgramArguments": ["/usr/local/bin/idroid-netcfg"],
+            "RunAtLoad": True,
+            "KeepAlive": {"SuccessfulExit": False},
+            "StandardOutPath": "/private/var/tmp/idroid-netcfg.log",
+            "StandardErrorPath": "/private/var/tmp/idroid-netcfg.log",
+        }
+        if daemons.get(key) != entry:
+            daemons[key] = entry
+            tmp = Path(str(launchd_plist) + ".tmp")
+            with open(tmp, "wb") as f:
+                plistlib.dump(ld, f, fmt=plistlib.FMT_BINARY)
+            os.replace(tmp, launchd_plist)
+
+
+def cmd_build(args: argparse.Namespace) -> None:
+    build_macos = IMAC_DIR / "scripts" / "build-macos.sh"
+    cmd = [str(build_macos), "--backend", args.backend]
+    if args.rebuild_vgpu:
+        cmd.append("--rebuild-vgpu")
+    if args.ikernel_only:
+        cmd.append("--ikernel-only")
+    print(f"==> Building host runtime ({' '.join(cmd)})...")
+    subprocess.run(cmd, check=True)
+    if args.ikernel_only:
+        return
+
+    for label, script, extra_args in [
+        ("Metal guest driver (reims-graphics.bundle)", IMAC_DIR / "scripts" / "build-gpu.sh", ["bundle"]),
+        ("CoreAudio guest HAL (iDroidAudio.driver)", IMAC_DIR / "scripts" / "build-audio.sh", []),
+        ("IPA installer daemon (idroid-installd)", IMAC_DIR / "scripts" / "build-installer.sh", []),
+    ]:
+        if script.is_file():
+            print(f"==> Building {label}...")
+            subprocess.run([str(script), *extra_args], check=True)
+
+
+def cmd_init_base(args: argparse.Namespace) -> None:
+    if not IKERNEL_BIN.is_file() or not FWPREP_BIN.is_file():
+        die(f"missing build outputs ({IKERNEL_BIN} or {FWPREP_BIN}); run './sandboxctl build' first")
+
+    if (BASE_ROOT / ".system-volume").is_file() and (BASE_ROOT / "private" / "var" / ".data-volume").is_file() and not args.force:
+        print(f"[*] Base image already initialized at {BASE_ROOT} (pass --force to rebuild)")
+        stage_guest_components(BASE_ROOT)
+        return
+
+    FW_DIR.mkdir(parents=True, exist_ok=True)
+    docker_fetcher = IMAC_DIR / "docker" / "fetch-firmware.py"
+    print(f"==> Verifying / downloading official iOS 27.2.1 (iPhone14,7) IPSW members into {FW_DIR}...")
+    subprocess.run(
+        [sys.executable, str(docker_fetcher), "--device", "iPhone14,7", "--out", str(FW_DIR)],
+        check=True,
+    )
+
+    BASE_ROOT.parent.mkdir(parents=True, exist_ok=True)
+    fwprep_cmd = [
+        str(FWPREP_BIN),
+        "install",
+        "-firmware",
+        str(FW_DIR),
+        "-root",
+        str(BASE_ROOT),
+        "-ikernel",
+        str(IKERNEL_BIN),
+        "-device",
+        "iPhone14,7",
+    ]
+    if not args.clean_firmware:
+        fwprep_cmd.append("-keep")
+
+    print(f"==> Unpacking and preparing golden base image at {BASE_ROOT}...")
+    t0 = time.time()
+    subprocess.run(fwprep_cmd, check=True)
+    stage_guest_components(BASE_ROOT)
+    print(f"==> Golden base image ready in {time.time() - t0:.1f}s: {BASE_ROOT}")
+
+
+def cmd_create(args: argparse.Namespace) -> None:
+    check_name(args.name)
+    sbx_dir = SANDBOXES_DIR / args.name
+    if sbx_dir.exists():
+        die(f"sandbox {args.name!r} already exists at {sbx_dir}")
+
+    if args.from_sandbox:
+        check_name(args.from_sandbox)
+        src_sbx = SANDBOXES_DIR / args.from_sandbox
+        if not (src_sbx / "root" / "sbin" / "launchd").is_file():
+            die(f"source sandbox {args.from_sandbox!r} does not exist")
+        running, _ = sandbox_is_running(src_sbx)
+        if running:
+            die(f"stop source sandbox {args.from_sandbox!r} before cloning for consistency")
+        src_root = src_sbx / "root"
+        src_disks = src_sbx / "disks"
+    else:
+        if not (BASE_ROOT / "sbin" / "launchd").is_file():
+            die(f"golden base image not found at {BASE_ROOT}; run './sandboxctl init-base' first")
+        src_root = BASE_ROOT
+        src_disks = BASE_ROOT.parent / "disks"
+
+    t0 = time.time()
+    sbx_dir.mkdir(parents=True, exist_ok=True)
+    (sbx_dir / "logs").mkdir(exist_ok=True)
+    (sbx_dir / "snapshots").mkdir(exist_ok=True)
+
+    apfs_clone(src_root, sbx_dir / "root")
+    if src_disks.is_dir():
+        apfs_clone(src_disks, sbx_dir / "disks")
+    meta = {
+        "name": args.name,
+        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "cloned_from": args.from_sandbox or "base",
+        "device": "iPhone14,7",
+        "os": "iOS 27.2.1 (24B156)",
+        "serial": generate_serial(),
+        "panel_port": allocate_panel_port(),
+    }
+    (sbx_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    dt_ms = (time.time() - t0) * 1000.0
+    print(f"[+] Created APFS CoW sandbox {args.name!r} in {dt_ms:.0f} ms (0 MB extra blocks)")
+    print(f"    Root:       {sbx_dir / 'root'}")
+    print(f"    Serial:     {meta['serial']}")
+    print(f"    Panel port: 127.0.0.1:{meta['panel_port']}")
+
+
+def stop_sandbox_dir(sbx_dir: Path, quiet: bool = False) -> None:
+    rt_file = sbx_dir / "runtime.json"
+    rt = {}
+    if rt_file.is_file():
+        try:
+            rt = json.loads(rt_file.read_text())
+        except Exception:
+            rt = {}
+    gpu_sock = rt.get("gpu_socket", f"/tmp/idroid-sbx-{sbx_dir.name}.sock")
+    gh_pid = int(rt.get("gpu_host_pid", 0) or 0)
+
+    # Gracefully stop gpu-host first so pipeline caches flush cleanly.
+    if pid_alive(gh_pid):
+        try:
+            os.kill(gh_pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(25):
+            if not pid_alive(gh_pid):
+                break
+            time.sleep(0.1)
+        if pid_alive(gh_pid):
+            try:
+                os.kill(gh_pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    pids = find_sandbox_pids(sbx_dir / "root", gpu_sock)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    if pids:
+        time.sleep(0.3)
+        for pid in find_sandbox_pids(sbx_dir / "root", gpu_sock):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    try:
+        if os.path.exists(gpu_sock):
+            os.unlink(gpu_sock)
+    except OSError:
+        pass
+    if rt_file.exists():
+        rt_file.unlink()
+    scratch_dir = sbx_dir / "scratch"
+    if scratch_dir.is_dir():
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+        scratch_dir.mkdir(exist_ok=True)
+    if not quiet:
+        print(f"[+] Stopped sandbox {sbx_dir.name!r}")
+
+
+def cmd_stop(args: argparse.Namespace) -> None:
+    if args.all:
+        if SANDBOXES_DIR.is_dir():
+            for d in sorted(SANDBOXES_DIR.iterdir()):
+                if (d / "meta.json").is_file():
+                    stop_sandbox_dir(d)
+        return
+    if not args.name:
+        die("specify a sandbox <name> or --all")
+    check_name(args.name)
+    sbx_dir = SANDBOXES_DIR / args.name
+    if not sbx_dir.is_dir():
+        die(f"sandbox {args.name!r} not found")
+    stop_sandbox_dir(sbx_dir)
+
+
+def cmd_boot(args: argparse.Namespace) -> None:
+    check_name(args.name)
+    sbx_dir = SANDBOXES_DIR / args.name
+    root_dir = sbx_dir / "root"
+    if not (root_dir / "sbin" / "launchd").is_file():
+        die(f"sandbox {args.name!r} not found; create it with './sandboxctl create {args.name}'")
+
+    running, _ = sandbox_is_running(sbx_dir)
+    if running:
+        die(f"sandbox {args.name!r} is already running (use './sandboxctl stop {args.name}' first)")
+
+    stop_sandbox_dir(sbx_dir, quiet=True)
+    meta = json.loads((sbx_dir / "meta.json").read_text())
+    panel_port = int(meta.get("panel_port", 27042))
+    serial = meta.get("serial", "SBX000000001")
+    gpu_sock = f"/tmp/idroid-sbx-{args.name}.sock"
+    logs_dir = sbx_dir / "logs"
+    logs_dir.mkdir(exist_ok=True)
+    boot_log = logs_dir / "boot.log"
+    gpu_log = logs_dir / "gpu-host.log"
+    scratch_dir = sbx_dir / "scratch"
+    scratch_dir.mkdir(exist_ok=True)
+
+    if not args.no_net:
+        sync_host_network(root_dir)
+
+    gpu_args: list[str] = []
+    gh_pid = 0
+    if not args.sw:
+        if not GPU_HOST_BIN.is_file():
+            die(f"missing {GPU_HOST_BIN}")
+        env = os.environ.copy()
+        lib_dir = str(GPU_DIR / "lib")
+        env["DYLD_LIBRARY_PATH"] = f"{lib_dir}:{env['DYLD_LIBRARY_PATH']}" if env.get("DYLD_LIBRARY_PATH") else lib_dir
+        gh_cmd = [str(GPU_HOST_BIN), "-v"]
+        if not args.headless:
+            gh_cmd.extend(["--display", str(panel_port)])
+        gh_cmd.append(gpu_sock)
+
+        with open(gpu_log, "wb") as gf, open(os.devnull, "rb") as devnull:
+            gh_proc = subprocess.Popen(gh_cmd, stdin=devnull, stdout=gf, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+            gh_pid = gh_proc.pid
+
+        for _ in range(80):
+            if os.path.exists(gpu_sock):
+                break
+            if gh_proc.poll() is not None:
+                tail = gpu_log.read_text(errors="replace")[-1500:] if gpu_log.is_file() else ""
+                die(f"gpu-host exited early:\n{tail}")
+            time.sleep(0.1)
+        if not os.path.exists(gpu_sock):
+            stop_sandbox_dir(sbx_dir, quiet=True)
+            die(f"timed out waiting for GPU socket {gpu_sock}; check {gpu_log}")
+
+        gpu_args = [
+            "--gpu",
+            gpu_sock,
+            "--gpu-not",
+            "cameracaptured",
+            "--guest-env",
+            "CA_DISABLE_PRECOMPILED_PIPELINES=1",
+            "--guest-env",
+            "RB_DISABLE_GPU=1",
+        ]
+
+    if args.refresh:
+        gpu_args.extend(["--refresh", str(args.refresh)])
+    if args.packages or args.tweaks:
+        gpu_args.append("--packages")
+    if args.tweaks:
+        gpu_args.append("--tweaks")
+
+    ik_cmd = [
+        str(IKERNEL_BIN),
+        "--root",
+        str(root_dir),
+        "--serial",
+        serial,
+        "--panel-port",
+        str(panel_port),
+        *gpu_args,
+        *(args.extra or []),
+        "/sbin/launchd",
+    ]
+    with open(boot_log, "wb") as bf, open(os.devnull, "rb") as devnull:
+        ik_proc = subprocess.Popen(ik_cmd, stdin=devnull, stdout=bf, stderr=subprocess.STDOUT, start_new_session=True)
+
+    rt = {
+        "ikernel_pid": ik_proc.pid,
+        "gpu_host_pid": gh_pid,
+        "gpu_socket": gpu_sock,
+        "panel_port": panel_port,
+        "mode": "software" if args.sw else ("metal-headless" if args.headless else "metal-window"),
+        "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    (sbx_dir / "runtime.json").write_text(json.dumps(rt, indent=2) + "\n")
+    print(f"[+] Booting iOS 27.2.1 sandbox {args.name!r} ({rt['mode']})")
+    print(f"    ikernel PID:  {ik_proc.pid}")
+    if gh_pid:
+        print(f"    gpu-host PID: {gh_pid}")
+    print(f"    Serial:       {serial}")
+    print(f"    Panel link:   127.0.0.1:{panel_port}")
+    print(f"    Boot log:     {boot_log}")
+    if gh_pid:
+        print(f"    GPU log:      {gpu_log}")
+
+
+def cmd_reset(args: argparse.Namespace) -> None:
+    check_name(args.name)
+    sbx_dir = SANDBOXES_DIR / args.name
+    if not sbx_dir.is_dir():
+        die(f"sandbox {args.name!r} not found")
+    if not (BASE_ROOT / "sbin" / "launchd").is_file():
+        die(f"golden base image missing at {BASE_ROOT}")
+    stop_sandbox_dir(sbx_dir, quiet=True)
+    t0 = time.time()
+    apfs_clone(BASE_ROOT, sbx_dir / "root")
+    base_disks = BASE_ROOT.parent / "disks"
+    if base_disks.is_dir():
+        apfs_clone(base_disks, sbx_dir / "disks")
+    print(f"[+] Reset sandbox {args.name!r} to clean factory base in {(time.time() - t0) * 1000:.0f} ms")
+
+
+def cmd_snapshot(args: argparse.Namespace) -> None:
+    check_name(args.name)
+    check_name(args.tag, "snapshot tag")
+    sbx_dir = SANDBOXES_DIR / args.name
+    if not (sbx_dir / "root" / "sbin").is_dir():
+        die(f"sandbox {args.name!r} not found")
+    running, _ = sandbox_is_running(sbx_dir)
+    if running and not args.live:
+        die(f"sandbox {args.name!r} is running; stop it first for a crash-consistent snapshot (or pass --live)")
+    snap_dst = sbx_dir / "snapshots" / args.tag
+    if snap_dst.exists() and not args.force:
+        die(f"snapshot {args.tag!r} already exists (pass --force to overwrite)")
+    t0 = time.time()
+    snap_dst.mkdir(parents=True, exist_ok=True)
+    apfs_clone(sbx_dir / "root", snap_dst / "root")
+    if (sbx_dir / "disks").is_dir():
+        apfs_clone(sbx_dir / "disks", snap_dst / "disks")
+    print(f"[+] Saved APFS CoW snapshot {args.name}@{args.tag} in {(time.time() - t0) * 1000:.0f} ms")
+
+
+def cmd_restore(args: argparse.Namespace) -> None:
+    check_name(args.name)
+    check_name(args.tag, "snapshot tag")
+    sbx_dir = SANDBOXES_DIR / args.name
+    snap_src = sbx_dir / "snapshots" / args.tag
+    if not (snap_src / "root" / "sbin" / "launchd").is_file():
+        die(f"snapshot {args.name}@{args.tag} not found at {snap_src}")
+    stop_sandbox_dir(sbx_dir, quiet=True)
+    t0 = time.time()
+    apfs_clone(snap_src / "root", sbx_dir / "root")
+    if (snap_src / "disks").is_dir():
+        apfs_clone(snap_src / "disks", sbx_dir / "disks")
+    print(f"[+] Restored sandbox {args.name!r} to snapshot {args.tag!r} in {(time.time() - t0) * 1000:.0f} ms")
+
+
+def cmd_install_ipa(args: argparse.Namespace) -> None:
+    check_name(args.name)
+    sbx_dir = SANDBOXES_DIR / args.name
+    root_dir = sbx_dir / "root"
+    if not (root_dir / "sbin" / "launchd").is_file():
+        die(f"sandbox {args.name!r} not found")
+    ipa_path = Path(args.ipa).expanduser().resolve()
+    if not ipa_path.is_file():
+        die(f"IPA file not found: {ipa_path}")
+
+    preflight = IMAC_DIR / "scripts" / "ipa-preflight.py"
+    with tempfile.TemporaryDirectory(prefix="sbx-ipa-") as tmp:
+        r = subprocess.run(
+            [sys.executable, str(preflight), str(ipa_path), "--extract", tmp],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0:
+            die(r.stderr.strip() or r.stdout.strip() or "IPA preflight failed")
+        app_name = r.stdout.strip()
+
+        if args.app_group:
+            sign_c = IMAC_DIR / "scripts" / "sign-app-group.c"
+            sign_bin = Path(tmp) / "sign-app-group"
+            subprocess.run(["/usr/bin/clang", "-O2", str(sign_c), "-o", str(sign_bin)], check=True)
+            apps = list((Path(tmp) / "Payload").glob("*.app"))
+            if len(apps) != 1:
+                die("expected exactly one .app inside Payload/")
+            app_bundle = apps[0]
+            bundles = [app_bundle, *(app_bundle / "PlugIns").glob("*.appex")]
+            parent_id = ""
+            for b in bundles:
+                info = plistlib.loads((b / "Info.plist").read_bytes())
+                bid = info["CFBundleIdentifier"]
+                exe = info["CFBundleExecutable"]
+                if b == app_bundle:
+                    parent_id = bid
+                    if args.app_group != f"group.{parent_id}":
+                        die(f"expected --app-group group.{parent_id}")
+                subprocess.run([str(sign_bin), str(b / exe), bid, args.app_group], check=True)
+
+        inbox = root_dir / "private" / "var" / "mobile" / "Media" / "iDroidInbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        entry = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+        part = inbox / f"{entry}.part"
+        shutil.copytree(Path(tmp) / "Payload", part / "Payload", symlinks=True)
+        os.replace(part, inbox / entry)
+
+        wake_fifo = inbox / ".wake"
+        if wake_fifo.exists():
+            try:
+                fd = os.open(str(wake_fifo), os.O_WRONLY | os.O_NONBLOCK)
+                os.write(fd, b"x")
+                os.close(fd)
+            except OSError:
+                pass
+        print(f"[+] Queued {app_name} into sandbox {args.name!r} inbox ({inbox / entry})")
+
+
+def cmd_list(_args: argparse.Namespace) -> None:
+    base_ready = (BASE_ROOT / ".system-volume").is_file()
+    print(f"Golden base image: {'READY' if base_ready else 'NOT INITIALIZED'} ({BASE_ROOT})")
+    if not SANDBOXES_DIR.is_dir():
+        print("Sandboxes: (none)")
+        return
+    rows = []
+    for d in sorted(SANDBOXES_DIR.iterdir()):
+        meta_file = d / "meta.json"
+        if not meta_file.is_file():
+            continue
+        meta = json.loads(meta_file.read_text())
+        running, rt = sandbox_is_running(d)
+        snaps = sorted(p.name for p in (d / "snapshots").iterdir() if p.is_dir()) if (d / "snapshots").is_dir() else []
+        state = f"RUNNING (pid={rt.get('ikernel_pid', '?')}, {rt.get('mode', 'metal')})" if running else "STOPPED"
+        rows.append((d.name, state, meta.get("serial", "-"), f"127.0.0.1:{meta.get('panel_port', '-')}", ",".join(snaps) or "-"))
+    if not rows:
+        print("Sandboxes: (none)")
+        return
+    print(f"\n{'NAME':<16} {'STATE':<34} {'SERIAL':<14} {'PANEL':<18} {'SNAPSHOTS'}")
+    print("-" * 96)
+    for name, state, serial, panel, snaps in rows:
+        print(f"{name:<16} {state:<34} {serial:<14} {panel:<18} {snaps}")
+
+
+def cmd_destroy(args: argparse.Namespace) -> None:
+    check_name(args.name)
+    sbx_dir = SANDBOXES_DIR / args.name
+    if not sbx_dir.is_dir():
+        die(f"sandbox {args.name!r} not found")
+    stop_sandbox_dir(sbx_dir, quiet=True)
+    shutil.rmtree(sbx_dir)
+    print(f"[+] Destroyed sandbox {args.name!r}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="sandboxctl", description="APFS Copy-on-Write Native iOS Sandbox Manager (macOS ARM64)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s_build = sub.add_parser("build", help="Compile native macOS host runtime (ikernel, fwprep, gpu-host) and iOS guest drivers")
+    s_build.add_argument("--ikernel-only", action="store_true", help="Only build ikernel, idroid-netcfg, and fwprep")
+    s_build.add_argument("--rebuild-vgpu", action="store_true", help="Force rebuild of Rust reims-vgpu library")
+    s_build.add_argument("--backend", choices=["metal", "vulkan"], default="metal", help="GPU host backend (default: metal)")
+    s_build.set_defaults(func=cmd_build)
+
+    s_init = sub.add_parser("init-base", help="Download official iOS 27.2.1 firmware & build golden base image")
+    s_init.add_argument("--force", action="store_true", help="Rebuild base/root even if already present")
+    s_init.add_argument("--clean-firmware", action="store_true", help="Delete downloaded .aea archives after unpacking")
+    s_init.set_defaults(func=cmd_init_base)
+
+    s_create = sub.add_parser("create", help="Create a new isolated iOS sandbox in <1s via APFS CoW")
+    s_create.add_argument("name", help="Sandbox instance name")
+    s_create.add_argument("--from", dest="from_sandbox", help="Clone from an existing stopped sandbox instead of base")
+    s_create.set_defaults(func=cmd_create)
+
+    s_boot = sub.add_parser("boot", help="Boot an iOS sandbox with native Apple Silicon Metal GPU")
+    s_boot.add_argument("name", help="Sandbox instance name")
+    s_boot.add_argument("--sw", action="store_true", help="Use CPU software framebuffer instead of Metal GPU")
+    s_boot.add_argument("--headless", action="store_true", help="Run Metal GPU host without opening an AppKit window")
+    s_boot.add_argument("--refresh", type=int, help="Target panel refresh rate in Hz (e.g. 60 or 120)")
+    s_boot.add_argument("--no-net", action="store_true", help="Do not sync host macOS network settings into guest")
+    s_boot.add_argument("--packages", action="store_true", help="Enable upstream /var/jb package environment")
+    s_boot.add_argument("--tweaks", action="store_true", help="Enable upstream package tweak loading (implies --packages)")
+    s_boot.set_defaults(func=cmd_boot)
+
+    s_stop = sub.add_parser("stop", help="Stop a running sandbox (or --all)")
+    s_stop.add_argument("name", nargs="?", help="Sandbox instance name")
+    s_stop.add_argument("--all", action="store_true", help="Stop all running sandboxes")
+    s_stop.set_defaults(func=cmd_stop)
+
+    s_reset = sub.add_parser("reset", help="Factory-reset a sandbox back to golden base in <1s")
+    s_reset.add_argument("name", help="Sandbox instance name")
+    s_reset.set_defaults(func=cmd_reset)
+
+    s_snap = sub.add_parser("snapshot", help="Take an instant APFS CoW snapshot of a sandbox")
+    s_snap.add_argument("name", help="Sandbox instance name")
+    s_snap.add_argument("tag", help="Snapshot tag name")
+    s_snap.add_argument("--force", action="store_true", help="Overwrite existing snapshot tag")
+    s_snap.add_argument("--live", action="store_true", help="Allow snapshotting without stopping first")
+    s_snap.set_defaults(func=cmd_snapshot)
+
+    s_rest = sub.add_parser("restore", help="Roll back a sandbox to a saved APFS CoW snapshot in <1s")
+    s_rest.add_argument("name", help="Sandbox instance name")
+    s_rest.add_argument("tag", help="Snapshot tag name")
+    s_rest.set_defaults(func=cmd_restore)
+
+    s_ipa = sub.add_parser("install-ipa", help="Install an .ipa (unencrypted or App Store encrypted with SC_Info) into a sandbox")
+    s_ipa.add_argument("name", help="Sandbox instance name")
+    s_ipa.add_argument("ipa", help="Path to .ipa file")
+    s_ipa.add_argument("--app-group", help="Optional group.<bundle-id> entitlement for unsigned IPAs")
+    s_ipa.set_defaults(func=cmd_install_ipa)
+
+    s_list = sub.add_parser("list", help="List all sandboxes, live states, and snapshots")
+    s_list.set_defaults(func=cmd_list)
+
+    s_dest = sub.add_parser("destroy", help="Stop and delete a sandbox and its snapshots")
+    s_dest.add_argument("name", help="Sandbox instance name")
+    s_dest.set_defaults(func=cmd_destroy)
+
+    return p
+
+
+def main() -> None:
+    parser = build_parser()
+    raw_argv = sys.argv[1:]
+    extra: list[str] = []
+    if "--" in raw_argv:
+        sep = raw_argv.index("--")
+        extra = raw_argv[sep + 1:]
+        raw_argv = raw_argv[:sep]
+    args = parser.parse_args(raw_argv)
+    args.extra = extra
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
